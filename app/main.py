@@ -44,6 +44,13 @@ def extract_value_after_label(full_text: str, label: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def has_meaningful_result(row: dict) -> bool:
+    return any(
+        row[key] != "No disponible"
+        for key in ("miembro_de_mesa", "ubicacion", "direccion_local_votacion")
+    )
+
+
 def extract_local_info(full_text: str) -> str:
     match = re.search(r"Tu local de votación\s*\n(.+?)(?:\nN° de Mesa:|\Z)", full_text, flags=re.IGNORECASE | re.DOTALL)
     if not match:
@@ -66,11 +73,13 @@ def extract_local_info(full_text: str) -> str:
 def extract_member_role(full_text: str) -> str:
     upper = full_text.upper()
     role_patterns = [
+        (r"\bTERCER\s+SUPLENTE\b", "TERCER SUPLENTE"),
+        (r"\bSEGUNDO\s+SUPLENTE\b", "SEGUNDO SUPLENTE"),
+        (r"\bPRIMER\s+SUPLENTE\b", "PRIMER SUPLENTE"),
         (r"\bPRESIDENTE(?:\s+DE\s+MESA)?\b", "PRESIDENTE"),
         (r"\bSECRETARIO(?:\s+DE\s+MESA)?\b", "SECRETARIO"),
         (r"\bSUPLENTE\b", "SUPLENTE"),
         (r"\bTERCER\s+MIEMBRO\b", "TERCER MIEMBRO"),
-        (r"\bMIEMBRO\s+DE\s+MESA\b", "MIEMBRO DE MESA"),
     ]
     for pattern, role in role_patterns:
         if re.search(pattern, upper):
@@ -90,14 +99,36 @@ def query_dni(page, dni: str) -> dict:
         page.goto(ONPE_URL, wait_until="domcontentloaded")
         # Evita fallos por variaciones de encoding/acentos en el placeholder.
         page.locator("input[placeholder*='DNI'], input[type='text']").first.fill(dni)
-        page.get_by_role("button", name=re.compile(r"consultar", re.IGNORECASE)).click()
-        page.wait_for_timeout(1800)
+        page.wait_for_timeout(400)
+        page.get_by_role("button", name=re.compile(r"consultar", re.IGNORECASE)).first.click()
+        page.wait_for_timeout(1200)
     except PlaywrightError:
         result["miembro_de_mesa"] = "Error de navegación"
         return result
 
-    body_text = page.locator("body").inner_text()
+    body_text = ""
+    for _ in range(4):
+        page.wait_for_timeout(1000)
+        body_text = page.locator("body").inner_text()
+        upper_probe = body_text.upper()
+        # Espera hasta que aparezca un bloque real de resultado.
+        if (
+            "DNI NO ENCONTRADO" in upper_probe
+            or "NO ERES MIEMBRO DE MESA" in upper_probe
+            or "ERES MIEMBRO DE MESA" in upper_probe
+            or "REGIÓN / PROVINCIA / DISTRITO" in upper_probe
+            or "REGION / PROVINCIA / DISTRITO" in upper_probe
+            or "TU LOCAL DE VOTACIÓN" in upper_probe
+            or "TU LOCAL DE VOTACION" in upper_probe
+        ):
+            break
+
     body_upper = body_text.upper()
+    body_upper_without_header = body_upper.replace(
+        "CONSULTA TU LOCAL DE VOTACIÓN Y SI ERES MIEMBRO DE MESA", ""
+    ).replace(
+        "CONSULTA TU LOCAL DE VOTACION Y SI ERES MIEMBRO DE MESA", ""
+    )
 
     if "DNI NO ENCONTRADO" in body_upper:
         result["miembro_de_mesa"] = "DNI no encontrado"
@@ -105,15 +136,26 @@ def query_dni(page, dni: str) -> dict:
             page.get_by_role("button", name=re.compile(r"aceptar", re.IGNORECASE)).first.click()
         return result
 
-    if "NO ERES MIEMBRO DE MESA" in body_upper:
+    if "ERROR INTERNO DEL SERVIDOR" in body_upper:
+        result["miembro_de_mesa"] = "Error interno ONPE"
+        return result
+
+    detected_role = extract_member_role(body_text)
+
+    if "NO ERES MIEMBRO DE MESA" in body_upper_without_header:
         result["miembro_de_mesa"] = "NO"
-    elif "ERES MIEMBRO DE MESA" in body_upper:
-        result["miembro_de_mesa"] = extract_member_role(body_text)
+    elif detected_role != "SI":
+        # Algunos resultados muestran solo el cargo (p. ej. "ERES TERCER SUPLENTE").
+        result["miembro_de_mesa"] = detected_role
+    elif "ERES MIEMBRO DE MESA" in body_upper_without_header:
+        result["miembro_de_mesa"] = "MIEMBRO DE MESA"
     elif "DNI NO VÁLIDO" in body_upper or "DNI NO VALIDO" in body_upper:
         result["miembro_de_mesa"] = "DNI no válido"
 
     ubicacion = extract_value_after_label(body_text, "Región / Provincia / Distrito")
-    if ubicacion:
+    if not ubicacion:
+        ubicacion = extract_value_after_label(body_text, "Region / Provincia / Distrito")
+    if ubicacion and ubicacion.lower() != "oficina central":
         result["ubicacion"] = ubicacion
 
     local_info = extract_local_info(body_text)
@@ -121,6 +163,24 @@ def query_dni(page, dni: str) -> dict:
         result["direccion_local_votacion"] = local_info
 
     return result
+
+
+def query_dni_with_retries(page, dni: str, retries: int = 3) -> dict:
+    best = {
+        "dni": dni,
+        "miembro_de_mesa": "No disponible",
+        "ubicacion": "No disponible",
+        "direccion_local_votacion": "No disponible",
+    }
+    for _ in range(retries):
+        row = query_dni(page, dni)
+        if row["miembro_de_mesa"] in {"NO", "DNI no encontrado", "DNI no válido"}:
+            return row
+        if has_meaningful_result(row):
+            return row
+        best = row
+        page.wait_for_timeout(1600)
+    return best
 
 
 def run(input_file: Path, output_file: Path, headless: bool) -> None:
@@ -137,7 +197,7 @@ def run(input_file: Path, output_file: Path, headless: bool) -> None:
             browser = p.chromium.launch(headless=headless)
         page = browser.new_page()
         for dni in dnis:
-            rows.append(query_dni(page, dni))
+            rows.append(query_dni_with_retries(page, dni))
         browser.close()
 
     output_file.parent.mkdir(parents=True, exist_ok=True)

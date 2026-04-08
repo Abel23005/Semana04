@@ -62,6 +62,21 @@ def extract_local_info(full_text: str) -> str:
     return filtered[0] if filtered else ""
 
 
+def extract_member_role(full_text: str) -> str:
+    upper = full_text.upper()
+    role_patterns = [
+        (r"\bPRESIDENTE(?:\s+DE\s+MESA)?\b", "PRESIDENTE"),
+        (r"\bSECRETARIO(?:\s+DE\s+MESA)?\b", "SECRETARIO"),
+        (r"\bSUPLENTE\b", "SUPLENTE"),
+        (r"\bTERCER\s+MIEMBRO\b", "TERCER MIEMBRO"),
+        (r"\bMIEMBRO\s+DE\s+MESA\b", "MIEMBRO DE MESA"),
+    ]
+    for pattern, role in role_patterns:
+        if re.search(pattern, upper):
+            return role
+    return "SI"
+
+
 def query_dni(page, dni: str) -> dict:
     result = {
         "dni": dni,
@@ -92,7 +107,7 @@ def query_dni(page, dni: str) -> dict:
     if "NO ERES MIEMBRO DE MESA" in body_upper:
         result["miembro_de_mesa"] = "NO"
     elif "ERES MIEMBRO DE MESA" in body_upper:
-        result["miembro_de_mesa"] = "SI"
+        result["miembro_de_mesa"] = extract_member_role(body_text)
     elif "DNI NO VÁLIDO" in body_upper or "DNI NO VALIDO" in body_upper:
         result["miembro_de_mesa"] = "DNI no válido"
 

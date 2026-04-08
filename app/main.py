@@ -1,4 +1,5 @@
 import argparse
+import os
 import re
 from pathlib import Path
 from typing import List
@@ -129,7 +130,11 @@ def run(input_file: Path, output_file: Path, headless: bool) -> None:
 
     rows = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
+        if os.name == "nt":
+            # En Windows esta opción resulta más estable para esta práctica.
+            browser = p.chromium.launch(channel="msedge", headless=headless)
+        else:
+            browser = p.chromium.launch(headless=headless)
         page = browser.new_page()
         for dni in dnis:
             rows.append(query_dni(page, dni))
